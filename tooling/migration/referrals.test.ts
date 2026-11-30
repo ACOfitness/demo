@@ -87,3 +87,41 @@ test('business conflicts return PT409 and backend retries are bounded to three a
  const bad=await pg.query("select proname from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','aco_private') and prosrc like '%40001%'");assert.equal(bad.rows.length,0);
  await pg.exec('set role service_role');
 });
+
+test('Paynow confirms one immutable order exactly once and rejects forged return tokens',async()=>{
+ const {paymentCheckout}=await import('../../server/payment-checkout');
+ const rpc=async<T>(name:string,values:Record<string,unknown>):Promise<T>=>{
+  assert.match(name,/^aco_(paynow_(order|update|load)|relational_commit)$/);
+  const keys=Object.keys(values);const result=await pg.query<{v:T}>(`select public.${name}(${keys.map((k,i)=>`${k} => $${i+1}`).join(',')}) v`,Object.entries(values).map(([k,v])=>['p_clients','p_trainers'].includes(k)?v:v&&typeof v==='object'?JSON.stringify(v):v));return result.rows[0].v;
+ };
+ const hid=id(90001);await pg.query("insert into aco_holds(id,client_id,trainer_id,product_id,intensity,starts_on,expires_at,status,price_grosz,base_price_grosz,payment_requested_at,flexible,kind) values($1,$2,$3,'personal',1,current_date,aco_private.app_now()+interval '15 minutes','active',10000,10000,aco_private.app_now(),true,'checkout')",[hid,id(5),id(3)]);
+ let creates=0,status='PENDING';
+ const gateway:typeof fetch=async(url,init)=>{if(init?.method==='POST'){creates++;assert.equal(JSON.parse(String(init.body)).amount,10000);return Response.json({paymentId:'TEST-PAYMENT',status:'NEW',redirectUrl:'https://paywall.sandbox.paynow.pl/payment/test'})}return Response.json({paymentId:'TEST-PAYMENT',status})};
+ const proof=async(v:string)=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v))).toString('hex');const pay=paymentCheckout(rpc,proof,proof,gateway);
+ const started=await pay.start(id(5),'package',hid);assert.deepEqual(await pay.start(id(5),'package',hid),started);assert.equal(creates,1);
+ await assert.rejects(pay.status(started.id,'forged'),/Brak dostępu/);
+ await assert.rejects(pay.start(id(1),'package',hid),/mismatch/);
+ assert.deepEqual(await pay.status(started.id,started.token),{status:'PENDING',settled:false});
+ status='CONFIRMED';assert.deepEqual(await pay.status(started.id,started.token),{status:'CONFIRMED',settled:true});
+ assert.deepEqual(await pay.status(started.id,started.token),{status:'CONFIRMED',settled:true});
+ assert.equal((await pg.query<any>('select count(*)::int n from aco_packages where client_id=$1',[id(5)])).rows[0].n,1);
+ for(const role of ['anon','authenticated']){await pg.exec('reset role;set role '+role);await assert.rejects(pg.query('select * from aco_private.paynow_orders'));await assert.rejects(pg.query('select aco_paynow_load($1)',[started.id]));}await pg.exec('reset role;set role service_role');
+});
+
+test('bonus entry preserves net revenue, ignores only weekly limit, and history is admin-only',async()=>{
+ const load=async(actor:number)=>decodeRelational((await pg.query<any>('select aco_relational_load($1,$2,null) v',[id(actor),id(actor+100)])).rows[0].v);
+ const db=await load(4),p=db.packages.find(p=>p.clientId===id(5))!;
+ const oldCount=p.count,price=p.price;const beforeAt=(await pg.query<any>('select aco_private.app_now() t')).rows[0].t;
+ const bonus=await command(4,{type:'bonusCredit',packageId:p.id},90010);assert.equal(bonus.db.packages.find((x:any)=>x.id===p.id).count,oldCount+1);
+ assert.equal(bonus.db.packages.find((x:any)=>x.id===p.id).price,price);
+ const previous=(await pg.query<any>('select aco_package_report($1,$2,$3) v',[id(4),id(104),beforeAt])).rows[0].v;assert.equal(previous.rows.find((r:any)=>r.table==='aco_packages'&&r.key===p.id).data.count,oldCount);
+ await assert.rejects(pg.query('select aco_package_report($1,$2,aco_private.app_now())',[id(5),id(105)]),/Admin only/);
+ const report=(await pg.query<any>('select aco_package_report($1,$2,aco_private.app_now()) v',[id(4),id(104)])).rows[0].v;
+ assert.equal(report.rows.find((r:any)=>r.table==='aco_packages'&&r.key===p.id).data.bonus_count,1);
+ const {recognizedRevenue}=await import('../../src/results-model');
+ const {execute}=await import('../../src/domain');const copy=await load(4);const pack=copy.packages.find(x=>x.id===p.id)!;pack.pendingStart=false;pack.flexible=false;pack.start=dateOf(new Date());pack.validUntil=dayAdd(pack.start,30);pack.vatPercent=23;pack.price=123;pack.count=2;pack.bonusCount=1;
+ const date=dayAdd(pack.start,1);copy.sessions.push({id:id(90011),clientId:p.clientId,trainerId:id(3),packageId:p.id,date:dayAdd(date,1),hour:10,kind:'training',status:'scheduled',publicNote:'',privateNote:'',comments:[]});
+ const booked=execute(copy,{role:'client',clientId:p.clientId,trainerId:''},{type:'makeup',packageId:p.id,date,hour:11});const session=booked.sessions.at(-1)!;assert.equal(session.complimentary,true);
+ session.status='completed';booked.sessions.find(s=>s.id===id(90011))!.status='completed';
+ const revenue=recognizedRevenue(booked).filter(r=>r.session.packageId===p.id);assert.equal(revenue.find(r=>r.session.id===session.id)!.grosz,0);assert.equal(revenue.reduce((n,r)=>n+r.grosz,0),10000);
+});

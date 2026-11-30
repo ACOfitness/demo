@@ -20,10 +20,11 @@ for(const account of source.accounts){await pg.query('insert into auth.users(id)
 const order=(await pg.query<{tables:string[]}>('select aco_private.relational_tables() tables')).rows[0].tables;
 for(const row of encodeRelational(source).sort((a,b)=>order.indexOf(a.table)-order.indexOf(b.table)))await pg.query('select aco_private.write_relational_row($1,$2,$3)',[row.table,row.key,row.data]);
 await pg.exec('set role service_role');
-const known=new Set(['aco_state_stamp','aco_registration_identity','aco_claim_activation_retry','aco_release_activation_attempt','aco_cancel_email_change','aco_registration_receipt','aco_begin_email_change','aco_finish_email_change','aco_set_test_clock','aco_account_lifecycle','aco_relational_load','aco_relational_commit','aco_relational_public_load','aco_rate_limit','aco_revoke_sessions','aco_claim_activation','aco_complete_activation']);
+const known=new Set(['aco_state_stamp','aco_paynow_order','aco_paynow_update','aco_paynow_load','aco_registration_identity','aco_claim_activation_retry','aco_release_activation_attempt','aco_cancel_email_change','aco_registration_receipt','aco_begin_email_change','aco_finish_email_change','aco_set_test_clock','aco_account_lifecycle','aco_relational_load','aco_relational_commit','aco_relational_public_load','aco_rate_limit','aco_revoke_sessions','aco_claim_activation','aco_complete_activation']);
 let failRegistrationCommit=false;let created=500,recoveries=0,passwordWrites=0,failCompletion=false,failEmailFinish=false,rejectEmail=false;const authEmails=new Map(source.accounts.map(a=>[a.id,a.email]));const passwords=new Map<string,string>();
 const fetcher:typeof fetch=async(input,init)=>{
  const url=new URL(String(input));
+ if(url.hostname==='api.sandbox.paynow.pl')return Response.json({paymentId:'PAY-'+JSON.parse(String(init?.body)).externalId,status:'NEW',redirectUrl:'https://paywall.sandbox.paynow.pl/payment/test'});
  if(url.pathname==='/auth/v1/user'&&init?.method!=='PUT'){
   const header=(init?.headers as Record<string,string>).Authorization;
   const claims=JSON.parse(Buffer.from(header.slice(7).split('.')[1],'base64url').toString());
