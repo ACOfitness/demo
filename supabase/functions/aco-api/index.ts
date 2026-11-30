@@ -1,3 +1,40 @@
+// server/paynow.ts
+var SANDBOX_API = "https://api.sandbox.paynow.pl";
+var DEMO_KEYS = { apiKey: "97a55694-5478-43b5-b406-fb49ebfdd2b5", signatureKey: "b305b996-bca5-4404-a0b7-2ccea3d2b64b" };
+async function signPaynow(keys, idempotencyKey, body) {
+  const message = JSON.stringify({ headers: { "Api-Key": keys.apiKey, "Idempotency-Key": idempotencyKey }, parameters: {}, body });
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(keys.signatureKey), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
+  return btoa(String.fromCharCode(...bytes));
+}
+var statuses = /* @__PURE__ */ new Set(["NEW", "PENDING", "CONFIRMED", "REJECTED", "ERROR", "EXPIRED", "ABANDONED"]);
+function sandboxRedirect(url2) {
+  const parsed = new URL(url2);
+  if (parsed.protocol !== "https:" || parsed.hostname !== "paywall.sandbox.paynow.pl" || parsed.username || parsed.password) throw Error("Nieprawid\u0142owy adres bramki testowej.");
+  return parsed.href;
+}
+function createPaynowSandbox(keys = DEMO_KEYS, fetcher = fetch) {
+  async function request(path, method, idempotencyKey, payload) {
+    const body = payload === void 0 ? "" : JSON.stringify(payload);
+    const response = await fetcher(SANDBOX_API + path, { method, redirect: "error", signal: AbortSignal.timeout(15e3), headers: { "Api-Key": keys.apiKey, "Idempotency-Key": idempotencyKey, Signature: await signPaynow(keys, idempotencyKey, body), "Content-Type": "application/json", Accept: "application/json", "User-Agent": "ACO-Sandbox/1.0" }, ...body ? { body } : {} });
+    if (!response.ok) throw Error(`Paynow Sandbox nie przyj\u0119\u0142o \u017C\u0105dania (${response.status}). Spr\xF3buj ponownie.`);
+    const result = await response.json();
+    if (typeof result.paymentId !== "string" || !statuses.has(result.status)) throw Error("Nieprawid\u0142owa odpowied\u017A Paynow.");
+    if (result.redirectUrl) result.redirectUrl = sandboxRedirect(result.redirectUrl);
+    return { paymentId: result.paymentId, status: result.status, ...result.redirectUrl ? { redirectUrl: result.redirectUrl } : {} };
+  }
+  return {
+    create(input) {
+      if (!Number.isSafeInteger(input.amount) || input.amount < 100 || input.amount > 1e8) throw Error("Paynow obs\u0142uguje kwoty od 1 z\u0142. Kwot\u0119 0 z\u0142 rozliczamy bez bramki.");
+      return request("/v3/payments", "POST", input.externalId, { amount: input.amount, currency: "PLN", externalId: input.externalId, description: input.kind === "package" ? "ACO! - zakup pakietu" : "ACO! - konsultacja", buyer: { email: "aco-sandbox@example.com" }, continueUrl: input.continueUrl, validityTime: input.validityTime });
+    },
+    status(paymentId) {
+      if (!/^[A-Za-z0-9-]{5,100}$/.test(paymentId)) throw Error("Nieprawid\u0142owy identyfikator p\u0142atno\u015Bci.");
+      return request("/v3/payments/" + encodeURIComponent(paymentId) + "/status", "GET", crypto.randomUUID());
+    }
+  };
+}
+
 // src/holidays.ts
 function holidayName(date2) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date2)) return;
@@ -24,7 +61,7 @@ function availabilityRanges(hours) {
 
 // src/business.ts
 var productColor = (db, s) => db.productCopies?.[s]?.color || (s === "physio" ? "#317E77" : "#CF513C");
-var productCopy = (db, s) => db.productCopies?.[s] || { name: s === "physio" ? "Powr\xF3t do zdrowia" : "Trening personalny", subtitle: "Pakiet trening\xF3w indywidualnych. Sta\u0142e godziny i wsparcie trenera.", bullets: ["60 minut tylko dla Ciebie", "Sta\u0142e godziny w grafiku", "Dziennik i komentarze trenera"] };
+var productCopy = (db, s) => db.productCopies?.[s] || { vatPercent: s === "personal" ? 23 : 0, name: s === "physio" ? "Powr\xF3t do zdrowia" : "Trening personalny", subtitle: "Pakiet trening\xF3w indywidualnych. Sta\u0142e godziny i wsparcie trenera.", bullets: ["60 minut tylko dla Ciebie", "Sta\u0142e godziny w grafiku", "Dziennik i komentarze trenera"] };
 function quote(db, clientId, service2, intensity, code = "", baseOverride) {
   const c = db.clients.find((c2) => c2.id === clientId);
   const base = baseOverride ?? (c?.individualPlan?.status === "approved" ? c.individualPlan.price : packagePrice(db, service2, intensity));
@@ -74,7 +111,7 @@ function business(db, a, cmd) {
     case "productCopy":
       if (cmd.copy.color && !/^#[0-9a-fA-F]{6}$/.test(cmd.copy.color)) throw Error("Wybierz poprawny kolor produktu.");
       if (!["personal", "physio"].includes(cmd.service) || !cmd.copy.name.trim() || !cmd.copy.subtitle.trim()) throw Error("Uzupe\u0142nij nazw\u0119 i podtytu\u0142.");
-      (db.productCopies ??= {})[cmd.service] = { color: cmd.copy.color || productColor(db, cmd.service), name: cmd.copy.name.trim(), subtitle: cmd.copy.subtitle.trim(), bullets: cmd.copy.bullets.map((s) => s.trim()).filter(Boolean) };
+      (db.productCopies ??= {})[cmd.service] = { vatPercent: cmd.copy.vatPercent ?? 0, color: cmd.copy.color || productColor(db, cmd.service), name: cmd.copy.name.trim(), subtitle: cmd.copy.subtitle.trim(), bullets: cmd.copy.bullets.map((s) => s.trim()).filter(Boolean) };
       break;
     case "promotion": {
       const p = cmd.promotion, value = p.kind === "email" ? p.value.trim().toLowerCase() : p.value.trim().toUpperCase();
@@ -143,6 +180,7 @@ var statusLabels = { scheduled: "Zaplanowany", completed: "Zrealizowany", no_sho
 var spends = (s) => ["completed", "no_show", "cancelled_late"].includes(s.status);
 var counts = (s) => s.status === "scheduled" || spends(s);
 var unbooked = (db, p) => Math.max(0, p.count - db.sessions.filter((s) => s.packageId === p.id && counts(s)).length);
+var bonusAvailable = (db, p) => Math.max(0, (p.bonusCount || 0) - db.sessions.filter((s) => s.packageId === p.id && s.complimentary && counts(s)).length);
 var currentPackage = (db, id2) => {
   const today = dateOf(new Date(db.now)), list = db.packages.filter((p) => p.clientId === id2 && p.start <= today).sort((a, b) => b.start.localeCompare(a.start));
   return list[0];
@@ -201,10 +239,10 @@ function getSession(db, a, id2) {
   if (!canSee(db, a, c)) throw Error("Brak dost\u0119pu do tego klienta.");
   return s;
 }
-function limitCheck(db, c, date2, exclude, extra = [], ignoreHold) {
+function limitCheck(db, c, date2, exclude, extra = [], ignoreHold, bonus = false) {
   if (db.sessions.some((s) => s.id !== exclude && s.clientId === c.id && s.kind === "training" && s.date === date2 && counts(s)) || extra.some((d) => d.date === date2) || db.holds.some((h) => h.id !== ignoreHold && h.clientId === c.id && h.status === "active" && h.expires > db.now && h.dates.some((d) => d.date === date2))) throw Error("Mo\u017Cna um\xF3wi\u0107 tylko jeden trening dziennie.");
-  const n = db.sessions.filter((s) => s.id !== exclude && s.clientId === c.id && s.kind === "training" && weekOf(s.date) === weekOf(date2) && counts(s)).length + db.holds.filter((h) => h.id !== ignoreHold && h.clientId === c.id && h.status === "active" && h.expires > db.now).flatMap((h) => h.dates).filter((d) => weekOf(d.date) === weekOf(date2)).length + extra.filter((d) => weekOf(d.date) === weekOf(date2)).length;
-  if (n >= c.intensity) throw Error(`Limit ${c.intensity} trening\xF3w w tygodniu zosta\u0142 wykorzystany. Wybierz inny tydzie\u0144.`);
+  const n = db.sessions.filter((s) => s.id !== exclude && s.clientId === c.id && s.kind === "training" && !s.complimentary && weekOf(s.date) === weekOf(date2) && counts(s)).length + db.holds.filter((h) => h.id !== ignoreHold && h.clientId === c.id && h.status === "active" && h.expires > db.now).flatMap((h) => h.dates).filter((d) => weekOf(d.date) === weekOf(date2)).length + extra.filter((d) => weekOf(d.date) === weekOf(date2)).length;
+  if (!bonus && n >= c.intensity) throw Error(`Limit ${c.intensity} trening\xF3w w tygodniu zosta\u0142 wykorzystany. Wybierz inny tydzie\u0144.`);
 }
 function invalidatePendingPlan(db, clientId) {
   for (const h of db.holds) if (h.clientId === clientId && h.status === "active") {
@@ -382,7 +420,7 @@ function execute(source, a, cmd) {
       if (p.flexible && p.startDeadline && s.date <= p.startDeadline && cmd.date > p.startDeadline && db.sessions.filter((x) => x.packageId === p.id && x.id !== s.id && x.date <= p.startDeadline && counts(x)).length < Math.min(p.intensity, p.count)) throw Error("Pierwsze treningi musz\u0105 pozosta\u0107 w terminie rozpocz\u0119cia pakietu.");
       if (cmd.date < p.start || cmd.date >= p.validUntil || p.frozen) throw Error("Termin jest poza wa\u017Cno\u015Bci\u0105 pakietu albo pakiet jest zamro\u017Cony.");
       if (!available(db, s.trainerId, cmd.date, cmd.hour, s.clientId, s.id, void 0, cmd.holidayOverride)) throw Error("Ten termin jest niedost\u0119pny.");
-      if (!cmd.ignoreLimits) limitCheck(db, { ...db.clients.find((c) => c.id === s.clientId), intensity: p.intensity }, cmd.date, s.id);
+      if (!cmd.ignoreLimits) limitCheck(db, { ...db.clients.find((c) => c.id === s.clientId), intensity: p.intensity }, cmd.date, s.id, [], void 0, !!s.complimentary);
       s.original = s.original || `${s.date} ${hourLabel(s.hour)}`;
       s.date = cmd.date;
       s.hour = cmd.hour;
@@ -566,7 +604,7 @@ function execute(source, a, cmd) {
       const startDeadline = h.flexible ? dayAdd(dateOf(now), terms.startDays) : void 0;
       if (h.flexible && h.start > startDeadline) throw Error("Pocz\u0105tek pakietu wypada poza terminem pierwszych trening\xF3w.");
       const anchor = h.flexible ? startDeadline : h.start;
-      db.packages.push({ id: id2, flexible: !!h.flexible, pendingStart: !!h.flexible, startDeadline, clientId: h.clientId, count: holdCount(h), start: h.flexible ? h.start > dateOf(now) ? h.start : dateOf(now) : h.start, cycleEnd: dayAdd(anchor, terms.cycleWeeks * 7), validUntil: dayAdd(anchor, terms.validWeeks * 7), protectionUntil: h.flexible ? dayAdd(anchor, terms.validWeeks * 7) : dayAdd(h.start, terms.validWeeks * 7 + terms.protectionDays), slots: h.slots, service: h.service, intensity: h.intensity, price: h.price, basePrice: pricing.base, discountPercent: pricing.percent, promotionId: pricing.promotionId });
+      db.packages.push({ id: id2, vatPercent: db.productCopies?.[h.service]?.vatPercent ?? (h.service === "personal" ? 23 : 0), flexible: !!h.flexible, pendingStart: !!h.flexible, startDeadline, clientId: h.clientId, count: holdCount(h), start: h.flexible ? h.start > dateOf(now) ? h.start : dateOf(now) : h.start, cycleEnd: dayAdd(anchor, terms.cycleWeeks * 7), validUntil: dayAdd(anchor, terms.validWeeks * 7), protectionUntil: h.flexible ? dayAdd(anchor, terms.validWeeks * 7) : dayAdd(h.start, terms.validWeeks * 7 + terms.protectionDays), slots: h.slots, service: h.service, intensity: h.intensity, price: h.price, basePrice: pricing.base, discountPercent: pricing.percent, promotionId: pricing.promotionId });
       if (pricing.code) {
         const promo = db.promotions?.find((p) => p.id === pricing.promotionId);
         if (!promo || promo.used >= promo.maxUses) throw Error("Limit u\u017Cy\u0107 kodu zosta\u0142 wyczerpany. Administrator musi wyja\u015Bni\u0107 rozliczenie.");
@@ -586,7 +624,8 @@ function execute(source, a, cmd) {
       if (!canSee(db, a, c) || p.frozen || !unbooked(db, p) || cmd.date >= p.validUntil || cmd.date < p.start) throw Error("Brak wa\u017Cnego wej\u015Bcia na ten termin.");
       if (p.flexible && initialQuotaRemaining(db, p) > 0 && cmd.date > p.startDeadline) throw Error(`Pierwsze ${Math.min(p.intensity, p.count)} treningi musz\u0105 odby\u0107 si\u0119 do ${labelDate(p.startDeadline)}. Skontaktuj si\u0119 z administratorem, je\u015Bli termin min\u0105\u0142.`);
       if (!available(db, c.trainerId, cmd.date, cmd.hour, c.id, void 0, void 0, cmd.holidayOverride)) throw Error("Termin jest zaj\u0119ty.");
-      if (!cmd.ignoreLimits) limitCheck(db, { ...c, intensity: p.intensity }, cmd.date);
+      const bonus = bonusAvailable(db, p) > 0;
+      if (!cmd.ignoreLimits) limitCheck(db, { ...c, intensity: p.intensity }, cmd.date, void 0, [], void 0, bonus);
       if (p.pendingStart) {
         const delta = Math.round((+at(cmd.date, 12) - +at(p.startDeadline, 12)) / 864e5);
         p.start = cmd.date;
@@ -595,7 +634,7 @@ function execute(source, a, cmd) {
         p.protectionUntil = p.validUntil;
         p.pendingStart = false;
       }
-      db.sessions.push({ id: uid(), clientId: c.id, trainerId: c.trainerId, locationId: db.trainers.find((t) => t.id === c.trainerId)?.locationId || locationsOf(db)[0].id, packageId: p.id, holidayOverride: !!cmd.holidayOverride, ignoreLimits: !!cmd.ignoreLimits, date: cmd.date, hour: cmd.hour, kind: "training", status: "scheduled", publicNote: "", privateNote: "", comments: [] });
+      db.sessions.push({ id: uid(), clientId: c.id, trainerId: c.trainerId, locationId: db.trainers.find((t) => t.id === c.trainerId)?.locationId || locationsOf(db)[0].id, packageId: p.id, complimentary: bonus, holidayOverride: !!cmd.holidayOverride, ignoreLimits: !!cmd.ignoreLimits, date: cmd.date, hour: cmd.hour, kind: "training", status: "scheduled", publicNote: "", privateNote: "", comments: [] });
       notify(db, "Um\xF3wiono trening", `${labelDate(cmd.date)}, ${hourLabel(cmd.hour)}.`, c.id);
       break;
     }
@@ -641,6 +680,16 @@ function execute(source, a, cmd) {
       p.validUntil = dayAdd(p.validUntil, cmd.days);
       p.protectionUntil = dayAdd(p.validUntil, rules(db).protectionDays);
       audit(db, `Przed\u0142u\u017Cono pakiet ${p.id} o ${cmd.days} dni`);
+      break;
+    }
+    case "bonusCredit": {
+      requireAdmin(a);
+      const p = db.packages.find((p2) => p2.id === cmd.packageId);
+      if (!p || p.validUntil <= dateOf(now)) throw Error("Wybierz wa\u017Cny pakiet.");
+      p.count++;
+      p.bonusCount = (p.bonusCount || 0) + 1;
+      notify(db, "Dodatkowe wej\u015Bcie gratis", "Administrator doda\u0142 bezp\u0142atny trening do Twojego pakietu. Wa\u017Cno\u015B\u0107: " + labelDate(dayAdd(p.validUntil, -1)), p.clientId);
+      audit(db, "Dodano bezp\u0142atne wej\u015Bcie: " + p.id);
       break;
     }
     case "freeze": {
@@ -743,100 +792,6 @@ function execute(source, a, cmd) {
 }
 var trainingCount = (n) => `${n} ${n === 1 ? "trening" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "treningi" : "trening\xF3w"}`;
 
-// src/validation.ts
-function validPhone(value) {
-  return /^\+?[\d\s().-]+$/.test(value.trim()) && /^\d{7,15}$/.test(value.replace(/\D/g, ""));
-}
-function validPesel(value) {
-  if (!/^\d{11}$/.test(value)) return false;
-  const digits = [...value].map(Number), weights = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3];
-  return (10 - digits.slice(0, 10).reduce((sum, n, i) => sum + n * weights[i], 0) % 10) % 10 === digits[10];
-}
-
-// src/auth.ts
-var guest = { role: "guest", trainerId: "", clientId: "" };
-function actorFor(a) {
-  return { role: a.role, trainerId: a.trainerId || "", clientId: a.clientId || "" };
-}
-var hex = (b) => Array.from(new Uint8Array(b), (v) => v.toString(16).padStart(2, "0")).join("");
-async function passwordHash(value, salt = uid()) {
-  if (value.length < 10) throw Error("Has\u0142o musi mie\u0107 co najmniej 10 znak\xF3w.");
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(value), "PBKDF2", false, ["deriveBits"]);
-  return { salt, hash: hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: 21e4 }, key, 256)) };
-}
-function unique(db, email) {
-  if (!/^\S+@\S+\.\S+$/.test(email)) throw Error("Podaj poprawny e-mail.");
-  if (db.accounts.some((a) => a.email === email) || db.clients.some((c) => c.email === email)) throw Error("Konto z tym adresem e-mail ju\u017C istnieje.");
-}
-function validBirthDate(value, now) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value) && value >= "1900-01-01" && value <= now.slice(0, 10) && (/* @__PURE__ */ new Date(value + "T12:00:00Z")).toISOString().slice(0, 10) === value;
-}
-async function registerAccount(db, cmd) {
-  unique(db, cmd.email.trim().toLowerCase());
-  if (!validBirthDate(cmd.birthDate || "", db.now)) throw Error("Podaj poprawn\u0105 dat\u0119 urodzenia.");
-  if (!validPhone(cmd.phone)) throw Error("Podaj poprawny numer telefonu (7\u201315 cyfr).");
-  const next = execute(db, guest, cmd);
-  const client = next.clients.at(-1);
-  next.accounts.push({ id: uid(), email: client.email, role: "client", clientId: client.id });
-  return { db: next };
-}
-async function addTrainer(db, actor, input) {
-  if (actor.role !== "admin") throw Error("Tylko administrator mo\u017Ce zarz\u0105dza\u0107 trenerami.");
-  if (input.locationId && !locationsOf(db).some((l) => l.id === input.locationId)) throw Error("Wybierz istniej\u0105ce miejsce pracy.");
-  if ((input.description || "").length > 2e3) throw Error("Opis mo\u017Ce mie\u0107 maksymalnie 2000 znak\xF3w.");
-  const email = input.email.trim().toLowerCase();
-  const old = input.id ? db.trainers.find((t) => t.id === input.id && !t.deleted) : void 0;
-  if (old && input.password) throw Error("U\u017Cyj opcji wyzerowania has\u0142a.");
-  if (input.id && !old) throw Error("Nie znaleziono trenera.");
-  const existing = db.accounts.find((a) => a.trainerId === old?.id && a.role === "trainer");
-  if (existing?.email !== email) unique(db, email);
-  if (!input.name.trim() || !input.products.length || input.products.some((p) => !["personal", "physio"].includes(p) || !Number.isFinite(input.productRates[p]) || input.productRates[p] <= 0) || input.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6) || input.hours.some((h) => !Number.isInteger(h) || h < 0 || h > 23)) throw Error("Uzupe\u0142nij dane, produkty, stawki i dost\u0119pno\u015B\u0107.");
-  if (input.consultationRate !== void 0 && (!Number.isFinite(input.consultationRate) || input.consultationRate <= 0)) throw Error("Podaj stawk\u0119 za konsultacj\u0119.");
-  if (input.pesel && !validPesel(input.pesel)) throw Error("Podaj poprawny PESEL z prawid\u0142ow\u0105 sum\u0105 kontroln\u0105.");
-  if (old && db.clients.some((c) => c.trainerId === old.id && c.prescribed && !input.products.includes(c.service))) throw Error("Nie mo\u017Cna wy\u0142\u0105czy\u0107 produktu przypisanego podopiecznym.");
-  if (!old && !input.password) throw Error("Ustaw has\u0142o trenera.");
-  const password = input.password ? await passwordHash(input.password) : void 0;
-  const next = structuredClone(db), id2 = old?.id || uid();
-  const { password: ignored, email: ignoredEmail, days: ignoredDays, hours: ignoredHours, ...fields2 } = input;
-  const history = old?.productRateHistory || old?.rates?.map((r) => ({ from: r.from, personal: r.rate, physio: r.rate })) || [{ from: "1900-01-01", ...old?.productRates || { personal: old?.rate || 0, physio: old?.rate || 0 } }];
-  const trainer = { ...old, ...fields2, id: id2, consultationRateHistory: [...(old?.consultationRateHistory || [{ from: "1900-01-01", rate: old?.consultationRate ?? (old?.rate || input.productRates[input.products[0]]) * 1.5 }]).filter((r) => r.from !== dateOf(new Date(db.now))), { from: dateOf(new Date(db.now)), rate: input.consultationRate ?? input.productRates[input.products[0]] * 1.5 }], days: old?.days || [], hours: old?.hours || [], rate: input.productRates[input.products[0]], productRateHistory: [...history.filter((r) => r.from !== dateOf(new Date(db.now))), { from: dateOf(new Date(db.now)), ...input.productRates }] };
-  delete trainer.specialty;
-  if (old) next.trainers[next.trainers.findIndex((t) => t.id === id2)] = trainer;
-  else next.trainers.push(trainer);
-  if (existing) {
-    const a = next.accounts.find((a2) => a2.id === existing.id);
-    a.email = email;
-    if (password) a.password = password;
-  } else next.accounts.push({ id: uid(), email, role: "trainer", trainerId: id2, password, mustChangePassword: true });
-  next.audit.unshift({ id: uid(), at: db.now, text: `${old ? "Zmieniono" : "Dodano"} trenera: ${input.name}` });
-  return next;
-}
-
-// src/admin-client-model.ts
-function prepareAdminClient(source, input) {
-  const email = input.email.trim().toLowerCase(), trainer = source.trainers.find((t) => t.id === input.trainerId && !t.deleted);
-  if (!trainer || !input.name.trim() || !/^\S+@\S+\.\S+$/.test(email) || !validPhone(input.phone) || !validBirthDate(input.birthDate, source.now)) throw Error("Sprawd\u017A dane klienta i wybierz trenera.");
-  if (source.accounts.some((a) => a.email.toLowerCase() === email) || source.clients.some((c) => c.email.toLowerCase() === email)) throw Error("Ten adres jest ju\u017C przypisany do klienta. Otw\xF3rz jego profil.");
-  if (input.mode === "consultation") {
-    if (!input.date || input.hour === void 0 || !bookingLeadAllowed(source, "consultation", input.date, input.hour, "admin") || !available(source, trainer.id, input.date, input.hour) || !available(source, trainer.id, input.date, input.hour + 1)) throw Error("Wybierz dwa kolejne wolne bloki na konsultacj\u0119.");
-  } else if (!input.service || !trainer.products?.includes(input.service) || ![1, 2, 3].includes(input.intensity || 0)) throw Error("Wybierz produkt trenera i cz\u0119stotliwo\u015B\u0107 trening\xF3w.");
-  const db = execute(source, { role: "admin", trainerId: "", clientId: "" }, { type: "manualClient", name: input.name, email, phone: input.phone, trainerId: trainer.id });
-  const client = db.clients.at(-1);
-  client.birthDate = input.birthDate;
-  client.answers = input.answers;
-  if (input.mode === "consultation") {
-    db.sessions.push({ id: uid(), clientId: client.id, trainerId: trainer.id, locationId: trainer.locationId || defaultLocation.id, date: input.date, hour: input.hour, kind: "consultation", status: "scheduled", consultationPrice: db.settings.consultation, publicNote: "", privateNote: "", comments: [] });
-    if (db.settings.consultation === 0) db.sales.push({ id: uid(), sessionId: db.sessions.at(-1).id, clientId: client.id, label: "Konsultacja bezp\u0142atna", amount: 0, date: db.now, status: "paid" });
-  } else {
-    client.service = input.service;
-    client.intensity = input.intensity;
-    client.prescribed = true;
-    client.invited = true;
-    db.audit.unshift({ id: uid(), at: db.now, text: "Administrator pomin\u0105\u0142 konsultacj\u0119 i zatwierdzi\u0142 aktywacj\u0119: " + client.name });
-  }
-  return { db, client };
-}
-
 // src/referrals.ts
 var defaultReferralProgram = { enabled: false, referrerAmount: 200, newClientAmount: 200, monthlyLimit: 5, validDays: 180, revision: 0 };
 var referralProgram = (db) => ({ ...defaultReferralProgram, ...db.referralProgram });
@@ -915,6 +870,75 @@ function referralCommand(db, a, cmd) {
     db.referralProgram = { ...p, revision: referralProgram(db).revision + 1 };
   }
   return db;
+}
+
+// src/validation.ts
+function validPhone(value) {
+  return /^\+?[\d\s().-]+$/.test(value.trim()) && /^\d{7,15}$/.test(value.replace(/\D/g, ""));
+}
+function validPesel(value) {
+  if (!/^\d{11}$/.test(value)) return false;
+  const digits = [...value].map(Number), weights = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3];
+  return (10 - digits.slice(0, 10).reduce((sum, n, i) => sum + n * weights[i], 0) % 10) % 10 === digits[10];
+}
+
+// src/auth.ts
+var guest = { role: "guest", trainerId: "", clientId: "" };
+function actorFor(a) {
+  return { role: a.role, trainerId: a.trainerId || "", clientId: a.clientId || "" };
+}
+var hex = (b) => Array.from(new Uint8Array(b), (v) => v.toString(16).padStart(2, "0")).join("");
+async function passwordHash(value, salt = uid()) {
+  if (value.length < 10) throw Error("Has\u0142o musi mie\u0107 co najmniej 10 znak\xF3w.");
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(value), "PBKDF2", false, ["deriveBits"]);
+  return { salt, hash: hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: 21e4 }, key, 256)) };
+}
+function unique(db, email) {
+  if (!/^\S+@\S+\.\S+$/.test(email)) throw Error("Podaj poprawny e-mail.");
+  if (db.accounts.some((a) => a.email === email) || db.clients.some((c) => c.email === email)) throw Error("Konto z tym adresem e-mail ju\u017C istnieje.");
+}
+function validBirthDate(value, now) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && value >= "1900-01-01" && value <= now.slice(0, 10) && (/* @__PURE__ */ new Date(value + "T12:00:00Z")).toISOString().slice(0, 10) === value;
+}
+async function registerAccount(db, cmd) {
+  unique(db, cmd.email.trim().toLowerCase());
+  if (!validBirthDate(cmd.birthDate || "", db.now)) throw Error("Podaj poprawn\u0105 dat\u0119 urodzenia.");
+  if (!validPhone(cmd.phone)) throw Error("Podaj poprawny numer telefonu (7\u201315 cyfr).");
+  const next = execute(db, guest, cmd);
+  const client = next.clients.at(-1);
+  next.accounts.push({ id: uid(), email: client.email, role: "client", clientId: client.id });
+  return { db: next };
+}
+async function addTrainer(db, actor, input) {
+  if (actor.role !== "admin") throw Error("Tylko administrator mo\u017Ce zarz\u0105dza\u0107 trenerami.");
+  if (input.locationId && !locationsOf(db).some((l) => l.id === input.locationId)) throw Error("Wybierz istniej\u0105ce miejsce pracy.");
+  if ((input.description || "").length > 2e3) throw Error("Opis mo\u017Ce mie\u0107 maksymalnie 2000 znak\xF3w.");
+  const email = input.email.trim().toLowerCase();
+  const old = input.id ? db.trainers.find((t) => t.id === input.id && !t.deleted) : void 0;
+  if (old && input.password) throw Error("U\u017Cyj opcji wyzerowania has\u0142a.");
+  if (input.id && !old) throw Error("Nie znaleziono trenera.");
+  const existing = db.accounts.find((a) => a.trainerId === old?.id && a.role === "trainer");
+  if (existing?.email !== email) unique(db, email);
+  if (!input.name.trim() || !input.products.length || input.products.some((p) => !["personal", "physio"].includes(p) || !Number.isFinite(input.productRates[p]) || input.productRates[p] <= 0) || input.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6) || input.hours.some((h) => !Number.isInteger(h) || h < 0 || h > 23)) throw Error("Uzupe\u0142nij dane, produkty, stawki i dost\u0119pno\u015B\u0107.");
+  if (input.consultationRate !== void 0 && (!Number.isFinite(input.consultationRate) || input.consultationRate <= 0)) throw Error("Podaj stawk\u0119 za konsultacj\u0119.");
+  if (input.pesel && !validPesel(input.pesel)) throw Error("Podaj poprawny PESEL z prawid\u0142ow\u0105 sum\u0105 kontroln\u0105.");
+  if (old && db.clients.some((c) => c.trainerId === old.id && c.prescribed && !input.products.includes(c.service))) throw Error("Nie mo\u017Cna wy\u0142\u0105czy\u0107 produktu przypisanego podopiecznym.");
+  if (!old && !input.password) throw Error("Ustaw has\u0142o trenera.");
+  const password = input.password ? await passwordHash(input.password) : void 0;
+  const next = structuredClone(db), id2 = old?.id || uid();
+  const { password: ignored, email: ignoredEmail, days: ignoredDays, hours: ignoredHours, ...fields2 } = input;
+  const history = old?.productRateHistory || old?.rates?.map((r) => ({ from: r.from, personal: r.rate, physio: r.rate })) || [{ from: "1900-01-01", ...old?.productRates || { personal: old?.rate || 0, physio: old?.rate || 0 } }];
+  const trainer = { ...old, ...fields2, id: id2, consultationRateHistory: [...(old?.consultationRateHistory || [{ from: "1900-01-01", rate: old?.consultationRate ?? (old?.rate || input.productRates[input.products[0]]) * 1.5 }]).filter((r) => r.from !== dateOf(new Date(db.now))), { from: dateOf(new Date(db.now)), rate: input.consultationRate ?? input.productRates[input.products[0]] * 1.5 }], days: old?.days || [], hours: old?.hours || [], rate: input.productRates[input.products[0]], productRateHistory: [...history.filter((r) => r.from !== dateOf(new Date(db.now))), { from: dateOf(new Date(db.now)), ...input.productRates }] };
+  delete trainer.specialty;
+  if (old) next.trainers[next.trainers.findIndex((t) => t.id === id2)] = trainer;
+  else next.trainers.push(trainer);
+  if (existing) {
+    const a = next.accounts.find((a2) => a2.id === existing.id);
+    a.email = email;
+    if (password) a.password = password;
+  } else next.accounts.push({ id: uid(), email, role: "trainer", trainerId: id2, password, mustChangePassword: true });
+  next.audit.unshift({ id: uid(), at: db.now, text: `${old ? "Zmieniono" : "Dodano"} trenera: ${input.name}` });
+  return next;
 }
 
 // src/management.ts
@@ -1154,6 +1178,8 @@ function projectState(source, userId) {
       hour: s.hour,
       kind: s.kind,
       status: s.status,
+      complimentary: s.complimentary,
+      vatPercent: s.vatPercent,
       holidayOverride: s.holidayOverride,
       locationId: s.locationId,
       consultationPrice: s.consultationPrice,
@@ -1284,6 +1310,7 @@ var fields = {
   editHold: { id, dates, slots: optional(array(object({ day, hour }), 7)), holidayOverride: optional(choice(true, false)), ignoreLimits: optional(choice(true, false)) },
   makeup: { packageId: id, date, hour, holidayOverride: optional(choice(true, false)), ignoreLimits: optional(choice(true, false)) },
   substitute: { clientId: id, trainerId: id, from: date, to: date },
+  bonusCredit: { packageId: id },
   extend: { packageId: id, days: number(1, 366, true) },
   validity: { packageId: id, date },
   freeze: { packageId: id },
@@ -1291,7 +1318,7 @@ var fields = {
   unblock: { id },
   settings: { personal: number(0, 1e6), physio: number(0, 1e6), consultation: number(0, 1e6), cancelHours: number(1, 8760, true), rules: optional(rules2), packagePrices: optional(object({ personal: prices, physio: prices })) },
   rate: { trainerId: id, rate: number(0.01, 1e6) },
-  productCopy: { service, copy: object({ color: optional((v) => typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v)), name: text(200, 1), subtitle: text(2e3, 1), bullets: array(text(1e3, 1), 20) }) },
+  productCopy: { service, copy: object({ vatPercent: optional(number(0, 100)), color: optional((v) => typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v)), name: text(200, 1), subtitle: text(2e3, 1), bullets: array(text(1e3, 1), 20) }) },
   promotion: { promotion: object({ kind: choice("email", "code"), value: text(254, 1), percent: number(1, 100), maxUses: number(0, 1e6, true), expires: (v) => v === "" || date(v), active: choice(true, false) }) },
   editExtraHours: { id, hours: number(0.01, 744), rate: number(0.01, 1e6), description: text(2e3, 1) },
   deleteExtraHours: { id },
@@ -1311,6 +1338,7 @@ function applyCommand(source, userId, input, serverNow) {
   const me = identityAccount(db, userId);
   if (me.mustChangePassword) throw Error("Najpierw zmie\u0144 has\u0142o tymczasowe.");
   const cmd = parseCommand(input);
+  if (cmd.type === "editHold" && db.holds.find((h) => h.id === cmd.id)?.paymentRequest) throw Error("P\u0142atno\u015B\u0107 jest w toku. Terminy mo\u017Cna zmieni\u0107 po jej zako\u0144czeniu.");
   if (cmd.type === "settings" && cmd.rules) {
     cmd.rules.consultationLeadHours ??= rules(db).consultationLeadHours ?? 24;
     cmd.rules.trainingLeadHours ??= rules(db).trainingLeadHours ?? 24;
@@ -1377,9 +1405,6 @@ function parseAdminClient(value) {
   return structuredClone(value);
 }
 
-// src/api-version.ts
-var API_VERSION = "2026-10-08-audit-fixes-1";
-
 // server/relational-store.ts
 var ruleColumns = { renewalDays: "renewal_days", cycleWeeks: "cycle_weeks", validWeeks: "validity_weeks", coachHoldHours: "coach_hold_hours", checkoutMinutes: "checkout_minutes", paymentReviewHours: "payment_review_hours", consultationLeadHours: "consultation_lead_hours", trainingLeadHours: "training_lead_hours", protectionDays: "protection_days", consultationDays: "consultation_days", startDays: "start_days", substituteHours: "substitute_hours", freezeDays: "freeze_days" };
 var money2 = (n) => n === void 0 ? null : Math.round(n * 100);
@@ -1425,7 +1450,7 @@ function encodeRelational(db, baseline = sourceRows.get(db) || []) {
   }
   for (const service2 of ["personal", "physio"]) {
     const copy = productCopy(db, service2);
-    add("aco_products", { id: service2, color: copy.color || (service2 === "physio" ? "#317E77" : "#CF513C"), name: copy.name, subtitle: copy.subtitle, bullets: copy.bullets });
+    add("aco_products", { id: service2, vat_percent: copy.vatPercent ?? (service2 === "personal" ? 23 : 0), color: copy.color || (service2 === "physio" ? "#317E77" : "#CF513C"), name: copy.name, subtitle: copy.subtitle, bullets: copy.bullets });
     for (const intensity of [1, 2, 3]) add("aco_product_prices", { id: service2 + ":" + intensity, product_id: service2, intensity, amount_grosz: money2(packagePrice(db, service2, intensity)) });
   }
   for (const l of locationsOf(db)) add("aco_locations", { id: l.id, name: l.name, address: l.address });
@@ -1433,7 +1458,7 @@ function encodeRelational(db, baseline = sourceRows.get(db) || []) {
   add("aco_settings", { id: "company", ...settings });
   for (const p of db.promotions || []) add("aco_promotions", { id: p.id, kind: p.kind, value: p.value, percent: p.percent, max_uses: p.kind === "code" ? p.maxUses : null, used: p.used, expires_on: p.expires || null, active: p.active });
   for (const p of db.packages) {
-    add("aco_packages", { id: p.id, wallet_spent_grosz: money2(p.walletSpent || 0), flexible: !!p.flexible, pending_start: !!p.pendingStart, start_deadline: p.startDeadline || null, client_id: p.clientId, product: p.service, intensity: p.intensity, count: p.count, starts_on: p.start, cycle_end: p.cycleEnd, valid_until: p.validUntil, protection_until: p.protectionUntil, price_grosz: money2(p.price), base_price_grosz: money2(p.basePrice ?? p.price), discount_percent: p.discountPercent || 0, promotion_id: p.promotionId || null, frozen: !!p.frozen });
+    add("aco_packages", { id: p.id, vat_percent: p.vatPercent ?? 0, bonus_count: p.bonusCount || 0, wallet_spent_grosz: money2(p.walletSpent || 0), flexible: !!p.flexible, pending_start: !!p.pendingStart, start_deadline: p.startDeadline || null, client_id: p.clientId, product: p.service, intensity: p.intensity, count: p.count, starts_on: p.start, cycle_end: p.cycleEnd, valid_until: p.validUntil, protection_until: p.protectionUntil, price_grosz: money2(p.price), base_price_grosz: money2(p.basePrice ?? p.price), discount_percent: p.discountPercent || 0, promotion_id: p.promotionId || null, frozen: !!p.frozen });
     for (const s of p.slots) add("aco_package_slots", { id: p.id + ":" + s.day + ":" + s.hour, package_id: p.id, weekday: s.day, hour: s.hour });
   }
   for (const h of db.holds) {
@@ -1445,14 +1470,14 @@ function encodeRelational(db, baseline = sourceRows.get(db) || []) {
   for (const s of db.substitutions) add("aco_substitutions", { id: s.id, client_id: s.clientId, trainer_id: s.trainerId, expires_at: iso(s.until), revoked_at: null });
   for (const s of db.sessions) {
     const start = starts(s.date, s.hour);
-    add("aco_sessions", { holiday_override: !!s.holidayOverride, ignore_limits: !!s.ignoreLimits, location_id: s.locationId || defaultLocation.id, id: s.id, client_id: s.clientId, trainer_id: s.trainerId, substitution_id: s.substituteId || null, package_id: s.packageId || null, kind: s.kind, starts_at: start, ends_at: new Date(+new Date(start) + (s.kind === "consultation" ? 90 : 60) * 6e4).toISOString(), status: s.status, original_starts_at: original(s.original), consultation_grosz: money2(s.consultationPrice) });
+    add("aco_sessions", { vat_percent: s.vatPercent ?? 0, complimentary: !!s.complimentary, holiday_override: !!s.holidayOverride, ignore_limits: !!s.ignoreLimits, location_id: s.locationId || defaultLocation.id, id: s.id, client_id: s.clientId, trainer_id: s.trainerId, substitution_id: s.substituteId || null, package_id: s.packageId || null, kind: s.kind, starts_at: start, ends_at: new Date(+new Date(start) + (s.kind === "consultation" ? 90 : 60) * 6e4).toISOString(), status: s.status, original_starts_at: original(s.original), consultation_grosz: money2(s.consultationPrice) });
     if (s.earned !== void 0) add("aco_earnings", { id: s.id, trainer_id: s.trainerId, session_id: s.id, kind: s.kind, hours: s.kind === "consultation" ? 1.5 : 1, rate_grosz: money2(s.rate || 0), amount_grosz: money2(s.earned), month: s.date.slice(0, 7) + "-01", description: "" });
     add("aco_public_notes", { session_id: s.id, body: s.publicNote });
     add("aco_trainer_notes", { session_id: s.id, body: s.privateNote });
     for (const c of s.comments) add("aco_comments", { id: c.id, session_id: s.id, author_label: c.author, body: c.text, created_at: iso(c.at) });
   }
   for (const b of db.blocks) if (!b.id.startsWith("busy:") && !b.id.startsWith("protected:")) add("aco_blackouts", { id: b.id, trainer_id: b.trainerId, starts_at: starts(b.date, b.hour), visibility: b.visibility || "busy" });
-  for (const s of db.sales) add("aco_sales", { id: s.id, client_id: s.clientId, package_id: s.packageId || null, session_id: s.sessionId || null, label: s.label, amount_grosz: money2(s.amount), status: s.status, settled_at: iso(s.date) });
+  for (const s of db.sales) add("aco_sales", { invoice_number: s.invoiceNumber || null, id: s.id, client_id: s.clientId, package_id: s.packageId || null, session_id: s.sessionId || null, label: s.label, amount_grosz: money2(s.amount), status: s.status, settled_at: iso(s.date) });
   for (const h of db.extraHours || []) add("aco_earnings", { id: h.id, trainer_id: h.trainerId, session_id: null, kind: "company", hours: h.hours, rate_grosz: money2(h.rate), amount_grosz: money2(h.amount), month: h.month + "-01", description: h.description, settled_at: h.settledAt || null, corrections: h.corrections || [] });
   for (const m of db.letters || []) add("aco_messages", { id: m.id, sender_id: accountProfile(m.from), recipient_id: accountProfile(m.to), subject: m.subject, body: m.body, created_at: iso(m.at), read_at: m.read ? previous("aco_messages", m.id)?.read_at || iso(db.now) : null });
   for (const m of db.messages) add("aco_events", { id: m.id, client_id: m.clientId || null, title: m.title, body: m.body, audience: m.target, created_at: iso(m.at) });
@@ -1492,20 +1517,20 @@ function decodeRelational(snapshot) {
     const c = db.clients.find((c2) => c2.id === r.client_id);
     if (c) c[r.slot === "approved" ? "individualPlan" : "planProposal"] = { service: r.product, intensity: r.intensity, cycleWeeks: r.cycle_weeks, validWeeks: r.validity_weeks, price: r.price_grosz / 100, status: r.status, proposedBy: r.proposed_by, proposedAt: iso(r.proposed_at), approvedAt: iso(r.approved_at) };
   }
-  for (const p of get("aco_products")) db.productCopies[p.id] = { color: p.color, name: p.name, subtitle: p.subtitle, bullets: p.bullets };
+  for (const p of get("aco_products")) db.productCopies[p.id] = { vatPercent: Number(p.vat_percent ?? 0), color: p.color, name: p.name, subtitle: p.subtitle, bullets: p.bullets };
   for (const p of get("aco_product_prices")) db.settings.packagePrices[p.product_id][p.intensity] = p.amount_grosz / 100;
   for (const p of get("aco_promotions")) db.promotions.push({ id: p.id, kind: p.kind, value: p.value, percent: Number(p.percent), maxUses: p.max_uses || 0, used: p.used, expires: p.expires_on || "", active: p.active });
-  for (const p of get("aco_packages")) db.packages.push({ id: p.id, walletSpent: (p.wallet_spent_grosz || 0) / 100, flexible: !!p.flexible, pendingStart: !!p.pending_start, startDeadline: p.start_deadline || void 0, clientId: p.client_id, service: p.product, intensity: p.intensity, count: p.count, start: p.starts_on, cycleEnd: p.cycle_end, validUntil: p.valid_until, protectionUntil: p.protection_until, price: p.price_grosz / 100, basePrice: p.base_price_grosz / 100, discountPercent: Number(p.discount_percent), promotionId: p.promotion_id || void 0, frozen: p.frozen, slots: get("aco_package_slots").filter((s) => s.package_id === p.id).map((s) => ({ day: s.weekday, hour: s.hour })) });
+  for (const p of get("aco_packages")) db.packages.push({ id: p.id, vatPercent: Number(p.vat_percent ?? 0), bonusCount: p.bonus_count || 0, walletSpent: (p.wallet_spent_grosz || 0) / 100, flexible: !!p.flexible, pendingStart: !!p.pending_start, startDeadline: p.start_deadline || void 0, clientId: p.client_id, service: p.product, intensity: p.intensity, count: p.count, start: p.starts_on, cycleEnd: p.cycle_end, validUntil: p.valid_until, protectionUntil: p.protection_until, price: p.price_grosz / 100, basePrice: p.base_price_grosz / 100, discountPercent: Number(p.discount_percent), promotionId: p.promotion_id || void 0, frozen: p.frozen, slots: get("aco_package_slots").filter((s) => s.package_id === p.id).map((s) => ({ day: s.weekday, hour: s.hour })) });
   for (const h of get("aco_holds")) db.holds.push({ id: h.id, walletAllocations: h.wallet_allocations || [], flexible: !!h.flexible, basePrice: h.base_price_grosz == null ? void 0 : h.base_price_grosz / 100, holidayOverride: !!h.holiday_override, ignoreLimits: !!h.ignore_limits, clientId: h.client_id, trainerId: h.trainer_id, service: h.product_id, intensity: h.intensity, start: h.starts_on, expires: iso(h.expires_at), price: h.price_grosz / 100, status: h.status, type: h.kind, terms: readRules(get("aco_hold_terms").find((t) => t.hold_id === h.id) || {}), dates: get("aco_hold_dates").filter((d) => d.hold_id === h.id).map((d) => ({ date: wall(d.starts_at).slice(0, 10), hour: Number(wall(d.starts_at).slice(11, 13)), original: d.original_starts_at ? wall(d.original_starts_at) : void 0 })), slots: get("aco_hold_slots").filter((s) => s.hold_id === h.id).map((s) => ({ day: s.weekday, hour: s.hour })), paymentRequest: h.payment_requested_at ? { at: iso(h.payment_requested_at), code: h.promotion_code || "", pricing: h.payment_quote || void 0 } : void 0 });
   for (const s of get("aco_substitutions")) if (!s.revoked_at) db.substitutions.push({ id: s.id, clientId: s.client_id, trainerId: s.trainer_id, until: iso(s.expires_at) });
   for (const s of get("aco_sessions")) {
     const earning = get("aco_earnings").find((e) => e.session_id === s.id);
-    db.sessions.push({ holidayOverride: !!s.holiday_override, ignoreLimits: !!s.ignore_limits, locationId: s.location_id || defaultLocation.id, id: s.id, clientId: s.client_id, trainerId: s.trainer_id, packageId: s.package_id || void 0, substituteId: s.substitution_id || void 0, kind: s.kind, status: s.status, date: wall(s.starts_at).slice(0, 10), hour: Number(wall(s.starts_at).slice(11, 13)), original: s.original_starts_at ? wall(s.original_starts_at) : void 0, consultationPrice: s.consultation_grosz == null ? void 0 : s.consultation_grosz / 100, rate: earning ? earning.rate_grosz / 100 : void 0, earned: earning ? earning.amount_grosz / 100 : void 0, publicNote: get("aco_public_notes").find((n) => n.session_id === s.id)?.body || "", privateNote: get("aco_trainer_notes").find((n) => n.session_id === s.id)?.body || "", comments: get("aco_comments").filter((c) => c.session_id === s.id).map((c) => ({ id: c.id, author: c.author_label || profile(c.author_id).name || "", text: c.body, at: iso(c.created_at) })) });
+    db.sessions.push({ vatPercent: Number(s.vat_percent ?? 0), complimentary: !!s.complimentary, holidayOverride: !!s.holiday_override, ignoreLimits: !!s.ignore_limits, locationId: s.location_id || defaultLocation.id, id: s.id, clientId: s.client_id, trainerId: s.trainer_id, packageId: s.package_id || void 0, substituteId: s.substitution_id || void 0, kind: s.kind, status: s.status, date: wall(s.starts_at).slice(0, 10), hour: Number(wall(s.starts_at).slice(11, 13)), original: s.original_starts_at ? wall(s.original_starts_at) : void 0, consultationPrice: s.consultation_grosz == null ? void 0 : s.consultation_grosz / 100, rate: earning ? earning.rate_grosz / 100 : void 0, earned: earning ? earning.amount_grosz / 100 : void 0, publicNote: get("aco_public_notes").find((n) => n.session_id === s.id)?.body || "", privateNote: get("aco_trainer_notes").find((n) => n.session_id === s.id)?.body || "", comments: get("aco_comments").filter((c) => c.session_id === s.id).map((c) => ({ id: c.id, author: c.author_label || profile(c.author_id).name || "", text: c.body, at: iso(c.created_at) })) });
   }
   for (const b of get("aco_blackouts")) db.blocks.push({ id: b.id, trainerId: b.trainer_id, date: wall(b.starts_at).slice(0, 10), hour: Number(wall(b.starts_at).slice(11, 13)), visibility: b.visibility });
   db.recurringBusy = get("aco_recurring_busy").map((b) => ({ trainerId: b.trainer_id, day: b.weekday, hour: b.hour }));
   for (const b of get("aco_busy_slots")) db.blocks.push({ id: "busy:" + b.trainer_id + ":" + b.starts_at, trainerId: b.trainer_id, date: wall(b.starts_at).slice(0, 10), hour: Number(wall(b.starts_at).slice(11, 13)), visibility: "busy" });
-  for (const s of get("aco_sales")) db.sales.push({ id: s.id, clientId: s.client_id, packageId: s.package_id || void 0, sessionId: s.session_id || void 0, label: s.label, amount: s.amount_grosz / 100, status: s.status, date: iso(s.settled_at) });
+  for (const s of get("aco_sales")) db.sales.push({ invoiceNumber: s.invoice_number || void 0, id: s.id, clientId: s.client_id, packageId: s.package_id || void 0, sessionId: s.session_id || void 0, label: s.label, amount: s.amount_grosz / 100, status: s.status, date: iso(s.settled_at) });
   for (const e of get("aco_earnings")) if (e.kind === "company") db.extraHours.push({ id: e.id, trainerId: e.trainer_id, month: e.month.slice(0, 7), hours: Number(e.hours), rate: e.rate_grosz / 100, amount: e.amount_grosz / 100, description: e.description, settledAt: iso(e.settled_at) || void 0, corrections: e.corrections || [] });
   for (const m of get("aco_messages")) db.letters.push({ id: m.id, from: accountId(m.sender_id), to: accountId(m.recipient_id), fromName: profile(m.sender_id).name || "", toName: profile(m.recipient_id).name || "", subject: m.subject, body: m.body, at: iso(m.created_at), read: !!m.read_at });
   for (const m of get("aco_events")) db.messages.push({ id: m.id, clientId: m.client_id || void 0, title: m.title, body: m.body, target: m.audience, at: iso(m.created_at), read: false });
@@ -1560,10 +1585,90 @@ function relationalCommitArgs(before, after, actorId, action) {
   }
   for (const db of [before, after]) for (const c of db.clients) if (clients.has(c.id) && c.trainerId) trainers.add(c.trainerId);
   const actor = before.accounts.find((a) => a.id === actorId), profile = actor?.clientId || actor?.trainerId || actorId;
-  const calendar = ["startDeadline", "adminClient", "individualPlan", "reviewPlan", "standardPlan", "register", "hold", "editHold", "requestPayment", "payHold", "makeup", "reschedule", "outcome", "substitute", "transferClient", "block", "unblock", "freeze", "validity", "extend", "availability"].includes(action);
+  const calendar = ["startDeadline", "adminClient", "individualPlan", "reviewPlan", "standardPlan", "register", "hold", "editHold", "requestPayment", "payHold", "paynowConfirmed", "makeup", "reschedule", "outcome", "substitute", "transferClient", "block", "unblock", "freeze", "validity", "extend", "availability"].includes(action);
   const dependencies = baseline.filter((r) => r.table === "aco_referral_program" || r.table === "aco_accounts" && r.key === actorId || r.table === "aco_profiles" && r.key === profile || r.table === "aco_clients" && clients.has(r.key) || r.table === "aco_trainers" && trainers.has(r.key) || calendar && ["aco_settings", "aco_product_prices", "aco_promotions"].includes(r.table)).map(({ table, key, version }) => ({ table, key, version }));
   return { p_clock_version: before.clockVersion || 0, p_changes: delta.changes, p_removed: delta.removed, p_dependencies: dependencies, p_clients: [...clients].sort(), p_trainers: [...trainers].sort(), p_role: actor?.role || "registration", p_action: action };
 }
+
+// server/payment-checkout.ts
+function paymentCheckout(rpc, proof, hash2, fetcher = fetch) {
+  const gateway = createPaynowSandbox(void 0, fetcher);
+  const token = (id2) => proof("paynow-return:" + id2);
+  async function start(owner, kind, target) {
+    let order = await rpc("aco_paynow_order", { p_actor: owner, p_kind: kind, p_target: target });
+    const capability = await token(order.id);
+    if (!order.provider_id) {
+      const payment = await gateway.create({ amount: order.amount_grosz, externalId: order.id, kind, validityTime: order.validity_seconds, continueUrl: "https://acofitness.github.io/demo/panel.html?payment=" + order.id });
+      order = await rpc("aco_paynow_update", { p_id: order.id, p_provider: payment.paymentId, p_status: payment.status, p_redirect: payment.redirectUrl || null });
+    }
+    if (!order.redirect_url) throw Error("Nie uda\u0142o si\u0119 otworzy\u0107 p\u0142atno\u015Bci. Spr\xF3buj ponownie.");
+    return { id: order.id, token: capability, redirectUrl: order.redirect_url };
+  }
+  async function status(id2, capability) {
+    const expected = await token(id2);
+    let diff = expected.length ^ capability.length;
+    for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ (capability.charCodeAt(i) || 0);
+    if (diff) throw Error("Brak dost\u0119pu do p\u0142atno\u015Bci.");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { payment: order, snapshot } = await rpc("aco_paynow_load", { p_id: id2 });
+      if (order.settled_at) return { status: "CONFIRMED", settled: true };
+      if (!order.provider_id) return { status: "NEW", settled: false };
+      const actual = await gateway.status(order.provider_id);
+      if (actual.paymentId !== order.provider_id) throw Error("Nieprawid\u0142owe potwierdzenie p\u0142atno\u015Bci.");
+      await rpc("aco_paynow_update", { p_id: id2, p_provider: actual.paymentId, p_status: actual.status });
+      if (actual.status !== "CONFIRMED") return { status: actual.status, settled: false };
+      const before = decodeRelational(snapshot), working = structuredClone(before), account = working.accounts.find((a) => a.id === order.owner_id);
+      if (!account || account.disabled) throw Error("Wp\u0142ata wymaga sprawdzenia przez administratora.");
+      account.role = "admin";
+      account.mustChangePassword = false;
+      let next;
+      try {
+        next = applyCommand(working, account.id, order.kind === "package" ? { type: "payHold", id: order.target_id } : { type: "confirmConsultation", id: order.target_id }, snapshot.now);
+      } catch {
+        return { status: "CONFIRMED", settled: false, review: true };
+      }
+      next.accounts = before.accounts;
+      const delta = relationalCommitArgs(before, next, account.id, "paynowConfirmed");
+      try {
+        await rpc("aco_relational_commit", { ...delta, p_role: "admin", p_actor: account.id, p_session: null, p_request: id2, p_hash: await hash2("paynow:" + id2 + ":" + order.provider_id) });
+        return { status: "CONFIRMED", settled: true };
+      } catch (error) {
+        if (["40001", "PT409"].includes(error.code || "") && attempt < 2) continue;
+        throw error;
+      }
+    }
+    throw Error("Trwa zapis p\u0142atno\u015Bci. Sprawd\u017A ponownie za chwil\u0119.");
+  }
+  return { start, status };
+}
+
+// src/admin-client-model.ts
+function prepareAdminClient(source, input) {
+  const email = input.email.trim().toLowerCase(), trainer = source.trainers.find((t) => t.id === input.trainerId && !t.deleted);
+  if (!trainer || !input.name.trim() || !/^\S+@\S+\.\S+$/.test(email) || !validPhone(input.phone) || !validBirthDate(input.birthDate, source.now)) throw Error("Sprawd\u017A dane klienta i wybierz trenera.");
+  if (source.accounts.some((a) => a.email.toLowerCase() === email) || source.clients.some((c) => c.email.toLowerCase() === email)) throw Error("Ten adres jest ju\u017C przypisany do klienta. Otw\xF3rz jego profil.");
+  if (input.mode === "consultation") {
+    if (!input.date || input.hour === void 0 || !bookingLeadAllowed(source, "consultation", input.date, input.hour, "admin") || !available(source, trainer.id, input.date, input.hour) || !available(source, trainer.id, input.date, input.hour + 1)) throw Error("Wybierz dwa kolejne wolne bloki na konsultacj\u0119.");
+  } else if (!input.service || !trainer.products?.includes(input.service) || ![1, 2, 3].includes(input.intensity || 0)) throw Error("Wybierz produkt trenera i cz\u0119stotliwo\u015B\u0107 trening\xF3w.");
+  const db = execute(source, { role: "admin", trainerId: "", clientId: "" }, { type: "manualClient", name: input.name, email, phone: input.phone, trainerId: trainer.id });
+  const client = db.clients.at(-1);
+  client.birthDate = input.birthDate;
+  client.answers = input.answers;
+  if (input.mode === "consultation") {
+    db.sessions.push({ id: uid(), clientId: client.id, trainerId: trainer.id, locationId: trainer.locationId || defaultLocation.id, date: input.date, hour: input.hour, kind: "consultation", status: "scheduled", consultationPrice: db.settings.consultation, publicNote: "", privateNote: "", comments: [] });
+    if (db.settings.consultation === 0) db.sales.push({ id: uid(), sessionId: db.sessions.at(-1).id, clientId: client.id, label: "Konsultacja bezp\u0142atna", amount: 0, date: db.now, status: "paid" });
+  } else {
+    client.service = input.service;
+    client.intensity = input.intensity;
+    client.prescribed = true;
+    client.invited = true;
+    db.audit.unshift({ id: uid(), at: db.now, text: "Administrator pomin\u0105\u0142 konsultacj\u0119 i zatwierdzi\u0142 aktywacj\u0119: " + client.name });
+  }
+  return { db, client };
+}
+
+// src/api-version.ts
+var API_VERSION = "2026-11-30-paynow-packages-1";
 
 // server/accounts.ts
 async function publicAction(body, req, services) {
@@ -1573,7 +1678,11 @@ async function publicAction(body, req, services) {
   const phase = body.action === "activation" ? body.password === void 0 ? "verify" : "save" : body.action;
   const limit = body.action === "publicState" ? 120 : 60;
   if (!await rpc("aco_rate_limit", { p_key: await hash2(body.action + ":" + phase + ":" + ip), p_max: limit, p_seconds: body.action === "publicState" ? 60 : 3600 })) throw Error("Zbyt wiele pr\xF3b. Spr\xF3buj ponownie p\xF3\u017Aniej.");
-  if (body.action === "register" && await rpc("aco_registration_receipt", { p_request: body.requestId, p_hash: await hash2(JSON.stringify(parseRegistration(body.command))) })) return { ok: true };
+  if (body.action === "register" && await rpc("aco_registration_receipt", { p_request: body.requestId, p_hash: await hash2(JSON.stringify(parseRegistration(body.command))) })) {
+    const command2 = parseRegistration(body.command), owner = await rpc("aco_registration_identity", { p_request: body.requestId, p_hash: await hash2(JSON.stringify(command2)), p_email: command2.email.trim().toLowerCase() });
+    const recovered = decodeRelational(await rpc("aco_relational_public_load", { p_email: command2.email.trim().toLowerCase() })), account = recovered.accounts.find((a) => a.id === owner), meeting = recovered.sessions.find((s) => s.clientId === account?.clientId && s.kind === "consultation");
+    return { ok: true, ...meeting && !recovered.sales.some((s) => s.sessionId === meeting.id && s.status === "paid") && (meeting.consultationPrice ?? recovered.settings.consultation) > 0 ? { paymentOwner: owner, paymentTarget: meeting.id } : {} };
+  }
   const lookupEmail = body.action === "register" ? parseRegistration(body.command).email : body.action === "activation" && typeof body.email === "string" ? body.email : null;
   let snapshot = await rpc("aco_relational_public_load", { p_email: lookupEmail }), db = decodeRelational(snapshot);
   if (body.action === "publicState") return { accountId: "", revision: snapshot.revision, db: publicState(db) };
@@ -1653,7 +1762,7 @@ async function publicAction(body, req, services) {
       try {
         await rpc("aco_relational_commit", { p_actor: userId, p_session: null, p_request: body.requestId, p_hash: await hash2(JSON.stringify(command)), ...delta });
         committed = true;
-        return { ok: true };
+        return { ok: true, ...db.settings.consultation > 0 ? { paymentOwner: userId, paymentTarget: next.sessions.find((s) => s.clientId === client.id && s.kind === "consultation").id } : {} };
       } catch (error) {
         if (["40001", "PT409"].includes(error.code || "") && attempt < 2) continue;
         throw error;
@@ -1715,6 +1824,7 @@ function createHandler(config, fetcher = fetch) {
     return Array.from(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("aco-activation:" + value))), (b) => b.toString(16).padStart(2, "0")).join("");
   };
   const services = { rpc, auth, hash, credentialProof };
+  const payments = paymentCheckout(rpc, credentialProof, hash, fetcher);
   async function authenticate(req) {
     const authorization = req.headers.get("Authorization") || "";
     if (!/^Bearer [A-Za-z0-9_.-]+$/.test(authorization) || authorization.length > 1e4) throw new ApiError(401, "Zaloguj si\u0119 ponownie.");
@@ -1773,12 +1883,18 @@ function createHandler(config, fetcher = fetch) {
       } catch {
         throw new ApiError(400, "Nieprawid\u0142owy formularz.");
       }
-      const allowed = { adminClient: ["requestId", "input"], adminEmail: ["requestId", "accountId", "email", "confirmation"], accountLifecycle: ["requestId", "accountId", "mode", "confirmation"], testClock: ["requestId", "target"], state: ["cacheTag"], quote: ["id", "code"], command: ["requestId", "command"], publicState: [], register: ["requestId", "command"], activation: ["email", "birthDate", "password", "requestId"], trainer: ["requestId", "input"], resetPassword: ["requestId", "accountId"], changePassword: ["requestId", "oldPassword", "password"] };
+      const allowed = { packageReport: ["at"], checkout: ["id"], paymentStatus: ["id", "token"], adminClient: ["requestId", "input"], adminEmail: ["requestId", "accountId", "email", "confirmation"], accountLifecycle: ["requestId", "accountId", "mode", "confirmation"], testClock: ["requestId", "target"], state: ["cacheTag"], quote: ["id", "code"], command: ["requestId", "command"], publicState: [], register: ["requestId", "command"], activation: ["email", "birthDate", "password", "requestId"], trainer: ["requestId", "input"], resetPassword: ["requestId", "accountId"], changePassword: ["requestId", "oldPassword", "password"] };
       if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(allowed, body.action) || Object.keys(body).some((k) => k !== "action" && !allowed[body.action].includes(k))) throw new ApiError(400, "Nieprawid\u0142owe \u017C\u0105danie.");
+      if (body.action === "paymentStatus") {
+        if (!uuid.test(body.id) || typeof body.token !== "string" || body.token.length !== 64) throw new ApiError(400, "Nieprawid\u0142owa p\u0142atno\u015B\u0107.");
+        return reply(await payments.status(body.id, body.token));
+      }
       if (["publicState", "register", "activation"].includes(body.action)) {
         if ((body.action === "register" || body.action === "activation" && body.password !== void 0) && !uuid.test(body.requestId)) throw new ApiError(400, "Brak identyfikatora operacji.");
         try {
-          return reply(await publicAction(body, req, services));
+          const result = await publicAction(body, req, services);
+          if (body.action === "register" && "paymentOwner" in result && result.paymentOwner && "paymentTarget" in result && result.paymentTarget) return reply({ ok: true, payment: await payments.start(result.paymentOwner, "consultation", result.paymentTarget) });
+          return reply(result);
         } catch (error) {
           throw error instanceof ApiError ? error : new ApiError(422, error instanceof Error ? error.message : "Nieprawid\u0142owe dane.");
         }
@@ -1790,7 +1906,7 @@ function createHandler(config, fetcher = fetch) {
         stamp = await rpc("aco_state_stamp", { p_actor: identity.id, p_session: identity.sessionId });
         if (stamp && body.cacheTag === stamp.tag) return reply({ unchanged: true, cacheTag: stamp.tag, now: stamp.now, accountId: identity.id });
       }
-      const mutating = !["state", "quote"].includes(body.action);
+      const mutating = !["state", "quote", "checkout", "packageReport"].includes(body.action);
       if (mutating && !uuid.test(body.requestId)) throw new ApiError(400, "Brak identyfikatora operacji.");
       const args = { p_actor: identity.id, p_session: identity.sessionId, p_request: mutating ? body.requestId : null };
       const requestHash = mutating ? await hash(JSON.stringify(body)) : "";
@@ -1873,6 +1989,18 @@ function createHandler(config, fetcher = fetch) {
           const updated = await rpc("aco_relational_load", { ...args, p_request: null });
           return reply({ accountId: me.id, revision: updated.revision, db: projectState(decodeRelational(updated), me.id) });
         }
+        if (body.action === "packageReport") {
+          if (me.role !== "admin" || typeof body.at !== "string" || !Number.isFinite(Date.parse(body.at))) throw new ApiError(403, "Wybierz poprawn\u0105 dat\u0119 raportu.");
+          return reply(await rpc("aco_package_report", { p_actor: me.id, p_session: identity.sessionId, p_at: body.at }));
+        }
+        if (body.action === "checkout") {
+          if (me.role !== "client" || !uuid.test(body.id)) throw new ApiError(403, "Brak dost\u0119pu do p\u0142atno\u015Bci.");
+          try {
+            return reply({ payment: await payments.start(me.id, "package", body.id) });
+          } catch (error) {
+            throw error instanceof ApiError ? error : new ApiError(422, error.message);
+          }
+        }
         if (body.action === "quote") {
           const hold = db.holds.find((h) => h.id === body.id), client = db.clients.find((c) => c.id === hold?.clientId);
           if (!hold || !client || !canSee(db, { role: me.role, trainerId: me.trainerId || "", clientId: me.clientId || "" }, client) || typeof body.code !== "string" || body.code.length > 100) throw new ApiError(403, "Brak dost\u0119pu do rezerwacji.");
@@ -1900,6 +2028,10 @@ function createHandler(config, fetcher = fetch) {
               extra = { notice: "Profil zapisany. Potwierd\u017A zmian\u0119 adresu e-mail za pomoc\u0105 otrzymanej wiadomo\u015Bci." };
             }
             next = applyCommand(db, me.id, command, snapshot.now);
+            if (command?.type === "requestPayment") {
+              const h = next.holds.find((h2) => h2.id === command.id), old = db.holds.find((h2) => h2.id === command.id);
+              if (h && old) h.expires = new Date(Math.min(Date.parse(old.expires), Date.parse(snapshot.now) + 15 * 6e4)).toISOString();
+            }
           } else if (body.action === "adminClient") {
             if (me.role !== "admin") throw Error("Tylko administrator mo\u017Ce doda\u0107 klienta.");
             const input = parseAdminClient(body.input), prepared = prepareAdminClient(db, input), email = input.email.trim().toLowerCase();
