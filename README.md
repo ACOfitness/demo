@@ -34,10 +34,7 @@ otrzymuje cudzej prywatnej korespondencji. Administrator może zmieniać wspóln
 
 ## Rozliczenia
 
-Bramka płatnicza nie jest podłączona. Klient przekazuje rezerwację do rozliczenia,
-a administrator potwierdza rzeczywiście otrzymaną wpłatę. Przeglądarka klienta
-nie może zadeklarować opłaconego pakietu. Rezerwacje zachowują ustawiony limit
-czasu; nieopłacone wygasają. Konsultacje rozlicza administrator w Sprzedaży.
+Zakupy korzystają z Paynow Sandbox na publicznych danych demonstracyjnych. Kwota zamówienia pochodzi z bazy, a aktywacja wymaga potwierdzenia statusu bezpośrednio w API Paynow. Rozliczenie uruchamia się po powrocie do panelu z zachowanym potwierdzeniem w sessionStorage; zamknięcie całej sesji przeglądarki przed powrotem może wymagać obsługi administratora. Automatyczne powiadomienia bramki wymagają własnego konta Paynow. Klient nie może sam zadeklarować opłaconego pakietu.
 
 Ceny pakietów, promocje, opisy kart, dostępność, ważność, godziny dodatkowe,
 wiadomości i notatki korzystają z tego samego API. Zachowano interfejs ACO!,
@@ -45,3 +42,6 @@ kadrowanie zdjęć, kalendarz oraz pionowy dziennik.
 
 Szczegóły wdrożenia i ograniczenia: [stan migracji](docs/MIGRATION-STATUS.md).
 Zasady bezpieczeństwa: [granice bezpieczeństwa](docs/SECURITY-BOUNDARIES.md).
+
+
+Raport „Wyniki → Pakiety” zapisuje historię od wdrożenia 30 listopada 2026. Eksport CSV i widok do zapisania jako PDF pokazują stan na wybraną datę i godzinę. Fakturownia nie jest jeszcze podłączona; system nie generuje pozornych numerów faktur. VAT jest zapamiętywany przy zakupie, a wejścia gratis nie zmieniają wartości płatnych sesji.
