@@ -18,7 +18,11 @@ export async function publicAction(body:any,req:Request,services:AccountServices
  const phase=body.action==='activation'?(body.password===undefined?'verify':'save'):body.action;
  const limit=body.action==='publicState'?120:60;
  if(!await rpc<boolean>('aco_rate_limit',{p_key:await hash(body.action+':'+phase+':'+ip),p_max:limit,p_seconds:body.action==='publicState'?60:3600}))throw Error('Zbyt wiele prób. Spróbuj ponownie później.');
- if(body.action==='register'&&await rpc<boolean>('aco_registration_receipt',{p_request:body.requestId,p_hash:await hash(JSON.stringify(parseRegistration(body.command)))}))return {ok:true};
+ if(body.action==='register'&&await rpc<boolean>('aco_registration_receipt',{p_request:body.requestId,p_hash:await hash(JSON.stringify(parseRegistration(body.command)))})){
+  const command=parseRegistration(body.command),owner=await rpc<string>('aco_registration_identity',{p_request:body.requestId,p_hash:await hash(JSON.stringify(command)),p_email:command.email.trim().toLowerCase()});
+  const recovered=decode(await rpc<Snapshot>('aco_relational_public_load',{p_email:command.email.trim().toLowerCase()})),account=recovered.accounts.find(a=>a.id===owner),meeting=recovered.sessions.find(s=>s.clientId===account?.clientId&&s.kind==='consultation');
+  return {ok:true,...(meeting&&!recovered.sales.some(s=>s.sessionId===meeting.id&&s.status==='paid')&&(meeting.consultationPrice??recovered.settings.consultation)>0?{paymentOwner:owner,paymentTarget:meeting.id}:{})};
+ }
  const lookupEmail=body.action==='register'?parseRegistration(body.command).email:body.action==='activation'&&typeof body.email==='string'?body.email:null;
  let snapshot=await rpc<Snapshot>('aco_relational_public_load',{p_email:lookupEmail}),db=decode(snapshot);
  if(body.action==='publicState')return {accountId:'',revision:snapshot.revision,db:publicState(db)};
@@ -79,7 +83,7 @@ export async function publicAction(body:any,req:Request,services:AccountServices
    const delta=relationalCommitArgs(db,next,userId,'register');
    try{
     await rpc('aco_relational_commit',{p_actor:userId,p_session:null,p_request:body.requestId,p_hash:await hash(JSON.stringify(command)),...delta});
-    committed=true;return {ok:true};
+    committed=true;return {ok:true,...(db.settings.consultation>0?{paymentOwner:userId,paymentTarget:next.sessions.find(s=>s.clientId===client.id&&s.kind==='consultation')!.id}:{})};
    }catch(error){if(['40001','PT409'].includes((error as {code?:string}).code||'')&&attempt<2)continue;throw error}
   }
  }finally{

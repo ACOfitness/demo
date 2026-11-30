@@ -1,3 +1,4 @@
+import {paymentCheckout} from './payment-checkout';
 import {prepareAdminClient} from '../src/admin-client-model';
 import {parseAdminClient} from './commands';
 import {API_VERSION} from '../src/api-version';
@@ -29,6 +30,7 @@ export function createHandler(config:Config,fetcher:typeof fetch=fetch){
  }
  const credentialProof=async(value:string)=>{const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(config.serviceKey),{name:'HMAC',hash:'SHA-256'},false,['sign']);return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode('aco-activation:'+value))),b=>b.toString(16).padStart(2,'0')).join('')};
  const services={rpc,auth,hash,credentialProof};
+ const payments=paymentCheckout(rpc,credentialProof,hash,fetcher);
  async function authenticate(req:Request):Promise<Identity>{
   const authorization=req.headers.get('Authorization')||'';
   if(!/^Bearer [A-Za-z0-9_.-]+$/.test(authorization)||authorization.length>10000)throw new ApiError(401,'Zaloguj się ponownie.');
@@ -56,16 +58,17 @@ export function createHandler(config:Config,fetcher:typeof fetch=fetch){
    while(true){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>3000000){await reader.cancel();throw new ApiError(413,'Formularz jest zbyt duży.')}chunks.push(part.value)}
    const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
    let body;try{body=JSON.parse(new TextDecoder().decode(bytes))}catch{throw new ApiError(400,'Nieprawidłowy formularz.')}
-   const allowed:Record<string,string[]>={adminClient:['requestId','input'],adminEmail:['requestId','accountId','email','confirmation'],accountLifecycle:['requestId','accountId','mode','confirmation'],testClock:['requestId','target'],state:['cacheTag'],quote:['id','code'],command:['requestId','command'],publicState:[],register:['requestId','command'],activation:['email','birthDate','password','requestId'],trainer:['requestId','input'],resetPassword:['requestId','accountId'],changePassword:['requestId','oldPassword','password']};
+   const allowed:Record<string,string[]>={packageReport:['at'],checkout:['id'],paymentStatus:['id','token'],adminClient:['requestId','input'],adminEmail:['requestId','accountId','email','confirmation'],accountLifecycle:['requestId','accountId','mode','confirmation'],testClock:['requestId','target'],state:['cacheTag'],quote:['id','code'],command:['requestId','command'],publicState:[],register:['requestId','command'],activation:['email','birthDate','password','requestId'],trainer:['requestId','input'],resetPassword:['requestId','accountId'],changePassword:['requestId','oldPassword','password']};
    if(!body||typeof body!=='object'||Array.isArray(body)||!Object.hasOwn(allowed,body.action)||Object.keys(body).some(k=>k!=='action'&&!allowed[body.action].includes(k)))throw new ApiError(400,'Nieprawidłowe żądanie.');
+   if(body.action==='paymentStatus'){if(!uuid.test(body.id)||typeof body.token!=='string'||body.token.length!==64)throw new ApiError(400,'Nieprawidłowa płatność.');return reply(await payments.status(body.id,body.token));}
    if(['publicState','register','activation'].includes(body.action)){
     if((body.action==='register'||body.action==='activation'&&body.password!==undefined)&&!uuid.test(body.requestId))throw new ApiError(400,'Brak identyfikatora operacji.');
-    try{return reply(await publicAction(body,req,services))}catch(error){throw error instanceof ApiError?error:new ApiError(422,error instanceof Error?error.message:'Nieprawidłowe dane.')}
+    try{const result=await publicAction(body,req,services);if(body.action==='register'&&'paymentOwner' in result&&result.paymentOwner&&'paymentTarget' in result&&result.paymentTarget)return reply({ok:true,payment:await payments.start(result.paymentOwner as string,'consultation',result.paymentTarget as string)});return reply(result)}catch(error){throw error instanceof ApiError?error:new ApiError(422,error instanceof Error?error.message:'Nieprawidłowe dane.')}
    }
    const identity=await authenticate(req);
    let stamp:{tag:string;now:string}|undefined;
    if(body.action==='state'){if(body.cacheTag!==undefined&&(typeof body.cacheTag!=='string'||body.cacheTag.length>64))throw new ApiError(400,'Nieprawidłowy znacznik danych.');stamp=await rpc('aco_state_stamp',{p_actor:identity.id,p_session:identity.sessionId});if(stamp&&body.cacheTag===stamp.tag)return reply({unchanged:true,cacheTag:stamp.tag,now:stamp.now,accountId:identity.id})}
-   const mutating=!['state','quote'].includes(body.action);
+   const mutating=!['state','quote','checkout','packageReport'].includes(body.action);
    if(mutating&&!uuid.test(body.requestId))throw new ApiError(400,'Brak identyfikatora operacji.');
    const args={p_actor:identity.id,p_session:identity.sessionId,p_request:mutating?body.requestId:null};
    const requestHash=mutating?await hash(JSON.stringify(body)):'';
@@ -131,6 +134,8 @@ export function createHandler(config:Config,fetcher:typeof fetch=fetch){
      const updated=await rpc<Snapshot>('aco_relational_load',{...args,p_request:null});
      return reply({accountId:me.id,revision:updated.revision,db:projectState(decode(updated),me.id)});
     }
+    if(body.action==='packageReport'){if(me.role!=='admin'||typeof body.at!=='string'||!Number.isFinite(Date.parse(body.at)))throw new ApiError(403,'Wybierz poprawną datę raportu.');return reply(await rpc('aco_package_report',{p_actor:me.id,p_session:identity.sessionId,p_at:body.at}));}
+    if(body.action==='checkout'){if(me.role!=='client'||!uuid.test(body.id))throw new ApiError(403,'Brak dostępu do płatności.');try{return reply({payment:await payments.start(me.id,'package',body.id)});}catch(error){throw error instanceof ApiError?error:new ApiError(422,(error as Error).message);}}
     if(body.action==='quote'){
      const hold=db.holds.find(h=>h.id===body.id),client=db.clients.find(c=>c.id===hold?.clientId);
      if(!hold||!client||!canSee(db,{role:me.role,trainerId:me.trainerId||'',clientId:me.clientId||''},client)||typeof body.code!=='string'||body.code.length>100)throw new ApiError(403,'Brak dostępu do rezerwacji.');
@@ -149,6 +154,7 @@ export function createHandler(config:Config,fetcher:typeof fetch=fetch){
        command={...command,email:me.email};extra={notice:'Profil zapisany. Potwierdź zmianę adresu e-mail za pomocą otrzymanej wiadomości.'};
       }
       next=applyCommand(db,me.id,command,snapshot.now);
+      if(command?.type==='requestPayment'){const h=next.holds.find(h=>h.id===command.id),old=db.holds.find(h=>h.id===command.id);if(h&&old)h.expires=new Date(Math.min(Date.parse(old.expires),Date.parse(snapshot.now)+15*60000)).toISOString();}
       }else if(body.action==='adminClient'){
       if(me.role!=='admin')throw Error('Tylko administrator może dodać klienta.');
       const input=parseAdminClient(body.input),prepared=prepareAdminClient(db,input),email=input.email.trim().toLowerCase();

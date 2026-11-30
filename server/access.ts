@@ -45,7 +45,7 @@ export function projectState(source:Database,userId:string):Database {
  ...(own?{consultationRate:t.consultationRate,consultationRateHistory:structuredClone(t.consultationRateHistory),productRates:structuredClone(t.productRates),productRateHistory:structuredClone(t.productRateHistory),rates:structuredClone(t.rates),phone:t.phone,pesel:t.pesel,student:t.student,address:t.address,taxOffice:t.taxOffice}:{})};
  }),
  sessions:sessions.map(s=>({id:s.id,clientId:s.clientId,trainerId:s.trainerId,packageId:s.packageId,date:s.date,hour:s.hour,kind:s.kind,status:s.status,
- holidayOverride:s.holidayOverride,locationId:s.locationId,consultationPrice:s.consultationPrice,publicNote:s.publicNote,privateNote:me.role==='client'?'':s.privateNote,
+ complimentary:s.complimentary,vatPercent:s.vatPercent,holidayOverride:s.holidayOverride,locationId:s.locationId,consultationPrice:s.consultationPrice,publicNote:s.publicNote,privateNote:me.role==='client'?'':s.privateNote,
  comments:s.comments.map(c=>({id:c.id,author:c.author,text:c.text,at:c.at})),original:s.original,substituteId:s.substituteId,
  ...(admin||s.trainerId===me.trainerId?{rate:s.rate,earned:s.earned}:{})})),
  packages:source.packages.filter(p=>managed.has(p.clientId)).map(p=>structuredClone(p)),
